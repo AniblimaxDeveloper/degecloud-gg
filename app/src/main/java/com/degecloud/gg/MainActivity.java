@@ -11,13 +11,17 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.speech.RecognizerIntent;
+import android.speech.tts.TextToSpeech;
+import android.text.Editable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.style.StyleSpan;
 import android.view.Gravity;
 import android.view.View;
@@ -26,6 +30,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -37,8 +42,10 @@ import org.json.JSONObject;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -57,6 +64,7 @@ public class MainActivity extends Activity {
     static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     static final int REQ_VOICE = 101;
+    static final int REQ_IMAGE = 102;
 
     static final String DEFAULT_SYSTEM =
             "Kamu adalah Degecloud GG, AI all-rounder yang cerdas, akurat, dan profesional. "
@@ -66,6 +74,10 @@ public class MainActivity extends Activity {
     static final String DEEP_HINT =
             "Mode penalaran mendalam aktif: pecah masalah menjadi bagian kecil, periksa asumsi, "
             + "pertimbangkan alternatif, lalu beri kesimpulan yang jelas beserta tingkat keyakinannya.";
+
+    static final String[] LEN_NAMES = {"Ringkas", "Standar", "Detail"};
+    static final String[] FONT_NAMES = {"Kecil", "Sedang", "Besar"};
+    static final int[] FONT_SP = {14, 15, 17};
 
     static final String[] TIPS = {
             "Jelaskan konsep blockchain dengan analogi sederhana",
@@ -90,6 +102,7 @@ public class MainActivity extends Activity {
     private static final Pattern BOLD = Pattern.compile("\\*\\*(.+?)\\*\\*");
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
     private ChatStore store;
@@ -98,13 +111,18 @@ public class MainActivity extends Activity {
     private boolean busy;
     private boolean pendingFresh;
     private String pendingText = "";
+    private String pendingImg;
     private AiClient.Call activeCall;
     private StringBuilder streamBuf = new StringBuilder();
     private TextView streamingView;
 
+    private TextToSpeech tts;
+    private boolean ttsReady;
+
     private ScrollView scroll;
-    private LinearLayout chatBox;
-    private TextView titleView, subtitleView;
+    private LinearLayout chatBox, attachRow;
+    private TextView titleView, subtitleView, attachText;
+    private ImageView attachThumb;
     private EditText input;
     private Button sendBtn;
 
@@ -118,6 +136,8 @@ public class MainActivity extends Activity {
         if (providerIndex < 0 || providerIndex >= AiClient.PROVIDERS.length) providerIndex = 0;
         store = new ChatStore(this);
         buildUi();
+        initTts();
+        cleanupImages();
         refresh();
     }
 
@@ -125,19 +145,64 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         if (activeCall != null) activeCall.cancel();
         worker.shutdownNow();
+        io.shutdownNow();
+        if (tts != null) {
+            tts.stop();
+            tts.shutdown();
+        }
         super.onDestroy();
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_VOICE && resultCode == RESULT_OK && data != null) {
+        if (resultCode != RESULT_OK || data == null) return;
+
+        if (requestCode == REQ_VOICE) {
             ArrayList<String> results = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
             if (results != null && !results.isEmpty()) {
                 input.setText(results.get(0));
                 input.setSelection(input.getText().length());
             }
+        } else if (requestCode == REQ_IMAGE && data.getData() != null) {
+            final Uri uri = data.getData();
+            io.execute(() -> {
+                try {
+                    final String name = Media.saveImage(this, uri);
+                    ui.post(() -> {
+                        pendingImg = name;
+                        updateAttach();
+                    });
+                } catch (Exception e) {
+                    final String reason = e.getMessage() != null ? e.getMessage() : "tidak diketahui";
+                    ui.post(() -> toast("Gambar gagal: " + reason));
+                }
+            });
         }
+    }
+
+    private void initTts() {
+        tts = new TextToSpeech(this, status -> {
+            if (status != TextToSpeech.SUCCESS || tts == null) return;
+            int r = tts.setLanguage(new Locale("id", "ID"));
+            if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                tts.setLanguage(Locale.getDefault());
+            }
+            ttsReady = true;
+        });
+    }
+
+    private void cleanupImages() {
+        final Set<String> keep = new HashSet<>();
+        for (ChatStore.Chat c : store.sorted()) {
+            for (int i = 0; i < c.messages.length(); i++) {
+                JSONObject m = c.messages.optJSONObject(i);
+                if (m == null) continue;
+                String img = m.optString("img", "");
+                if (!img.isEmpty()) keep.add(img);
+            }
+        }
+        io.execute(() -> Media.cleanup(this, keep));
     }
 
     private void buildUi() {
@@ -147,7 +212,6 @@ public class MainActivity extends Activity {
         LinearLayout top = row();
         top.setPadding(dp(8), dp(8), dp(8), dp(8));
         top.setBackgroundColor(SURFACE);
-
         top.addView(button("Riwayat", SURFACE2, TEXT, v -> showHistory()));
 
         LinearLayout titles = vertical();
@@ -162,6 +226,10 @@ public class MainActivity extends Activity {
         titles.addView(titleView);
         titles.addView(subtitleView);
         titles.setOnClickListener(v -> pickProvider());
+        titles.setOnLongClickListener(v -> {
+            renameChat();
+            return true;
+        });
         top.addView(titles, new LinearLayout.LayoutParams(0, WRAP, 1f));
 
         top.addView(button("Baru", SURFACE2, TEXT, v -> newChat()));
@@ -174,10 +242,26 @@ public class MainActivity extends Activity {
         scroll.addView(chatBox);
         root.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));
 
-        LinearLayout bar = row();
-        bar.setPadding(dp(8), dp(8), dp(8), dp(8));
-        bar.setBackgroundColor(SURFACE);
+        attachRow = row();
+        attachRow.setPadding(dp(8), dp(6), dp(8), dp(6));
+        attachRow.setBackgroundColor(SURFACE);
+        attachThumb = new ImageView(this);
+        attachThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        attachRow.addView(attachThumb, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        attachText = text("", 13, MUTED);
+        attachText.setPadding(dp(10), 0, 0, 0);
+        attachRow.addView(attachText, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        attachRow.setOnClickListener(v -> {
+            pendingImg = null;
+            updateAttach();
+        });
+        attachRow.setVisibility(View.GONE);
+        root.addView(attachRow, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        LinearLayout bar = row();
+        bar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        bar.setBackgroundColor(SURFACE);
+        bar.addView(button("Foto", SURFACE2, TEXT, v -> pickImage()));
         bar.addView(button("Suara", SURFACE2, TEXT, v -> startVoice()));
 
         input = new EditText(this);
@@ -204,7 +288,8 @@ public class MainActivity extends Activity {
             return;
         }
         String text = input.getText().toString().trim();
-        if (!text.isEmpty()) sendPrompt(text);
+        if (text.isEmpty() && pendingImg == null) return;
+        sendPrompt(text);
     }
 
     private void sendPrompt(String text) {
@@ -215,12 +300,31 @@ public class MainActivity extends Activity {
             openSettings();
             return;
         }
+        if ("custom".equals(p.id) && urlFor(p).isEmpty()) {
+            toast("Isi Base URL Kustom dulu di menu Atur");
+            openSettings();
+            return;
+        }
+        if (modelFor(p).isEmpty()) {
+            toast("Isi nama model dulu di menu Atur");
+            openSettings();
+            return;
+        }
+        if (pendingImg != null && !p.vision) {
+            toast("Provider ini belum mendukung gambar. Ganti ke OpenAI, Claude, Gemini, OpenRouter, atau Kustom.");
+            return;
+        }
+
         ChatStore.Chat chat = store.current();
-        chat.messages.put(AiClient.msg("user", text));
-        if (chat.messages.length() == 1) chat.title = ChatStore.titleFrom(text);
+        chat.messages.put(newMsg("user", text, pendingImg));
+        if (chat.messages.length() == 1) {
+            chat.title = ChatStore.titleFrom(text.isEmpty() ? "Gambar" : text);
+        }
         chat.updated = System.currentTimeMillis();
         store.save();
+
         pendingText = text;
+        pendingImg = null;
         input.setText("");
         startCompletion(true);
     }
@@ -239,13 +343,42 @@ public class MainActivity extends Activity {
         startCompletion(false);
     }
 
+    private void editMessage(int index) {
+        if (busy) {
+            toast("Tunggu jawaban selesai dulu");
+            return;
+        }
+        ChatStore.Chat chat = store.current();
+        JSONObject m = chat.messages.optJSONObject(index);
+        if (m == null) return;
+        String text = m.optString("content");
+        String img = m.optString("img", "");
+
+        while (chat.messages.length() > index) {
+            chat.messages.remove(chat.messages.length() - 1);
+        }
+        if (chat.messages.length() == 0) chat.title = "Chat baru";
+        chat.updated = System.currentTimeMillis();
+        store.save();
+
+        pendingImg = img.isEmpty() ? null : img;
+        input.setText(text);
+        input.setSelection(text.length());
+        refresh();
+        toast("Pesan dimuat. Ubah lalu kirim.");
+    }
+
     private void startCompletion(boolean fresh) {
         final ChatStore.Chat chat = store.current();
         final AiClient.Provider p = provider();
         final String key = prefs.getString("key_" + p.id, "").trim();
         final String model = modelFor(p);
-        final String system = buildSystem();
-        final JSONArray hist = copyOf(chat.messages);
+        final String url = urlFor(p);
+        final List<AiClient.Turn> turns = buildTurns(chat, p);
+        final String lastText = lastUserText(chat);
+        final String bKey = braveKey();
+        final boolean doWeb = webOn() && !lastText.trim().isEmpty();
+        final String baseSystem = buildSystem();
         final AiClient.Call call = new AiClient.Call();
 
         activeCall = call;
@@ -256,8 +389,21 @@ public class MainActivity extends Activity {
         redraw();
 
         worker.execute(() -> {
+            String system = baseSystem;
             try {
-                String full = AiClient.stream(p, key, model, system, hist, call,
+                if (doWeb) {
+                    try {
+                        String found = WebSearch.search(bKey, cut(lastText, 300));
+                        if (!found.isEmpty()) {
+                            system = baseSystem
+                                    + "\n\nHasil pencarian web terbaru. Pakai sebagai rujukan dan sebut sumbernya bila relevan:\n"
+                                    + found;
+                        }
+                    } catch (Exception e) {
+                        ui.post(() -> toast("Pencarian web gagal, jawaban tanpa web"));
+                    }
+                }
+                String full = AiClient.stream(p, url, key, model, system, turns, call,
                         delta -> ui.post(() -> onDelta(delta)));
                 ui.post(() -> onDone(chat, full, call, null));
             } catch (Exception e) {
@@ -282,14 +428,17 @@ public class MainActivity extends Activity {
 
         if (err != null && !call.isCancelled()) {
             if (pendingFresh && chat.messages.length() > 0) {
+                JSONObject last = chat.messages.optJSONObject(chat.messages.length() - 1);
+                String img = last == null ? "" : last.optString("img", "");
                 chat.messages.remove(chat.messages.length() - 1);
                 input.setText(pendingText);
                 input.setSelection(pendingText.length());
+                pendingImg = img.isEmpty() ? null : img;
             }
             toast("Gagal: " + (err.getMessage() != null ? err.getMessage() : err.toString()));
         } else {
             String reply = full == null ? "" : full.trim();
-            if (!reply.isEmpty()) chat.messages.put(AiClient.msg("assistant", reply));
+            if (!reply.isEmpty()) chat.messages.put(newMsg("assistant", reply, null));
             chat.updated = System.currentTimeMillis();
         }
         store.save();
@@ -305,12 +454,25 @@ public class MainActivity extends Activity {
     private void refresh() {
         updateHeader();
         redraw();
+        updateAttach();
     }
 
     private void updateHeader() {
         AiClient.Provider p = provider();
+        String model = modelFor(p);
         titleView.setText(store.current().title);
-        subtitleView.setText(p.name + " | " + modelFor(p));
+        subtitleView.setText(p.name + " | " + (model.isEmpty() ? "model belum diatur" : model)
+                + (webOn() ? " | web" : ""));
+    }
+
+    private void updateAttach() {
+        if (pendingImg == null) {
+            attachRow.setVisibility(View.GONE);
+            return;
+        }
+        attachThumb.setImageBitmap(Media.thumb(this, pendingImg, 160));
+        attachText.setText("Gambar siap dikirim. Ketuk baris ini untuk membatalkan.");
+        attachRow.setVisibility(View.VISIBLE);
     }
 
     private void redraw() {
@@ -329,8 +491,7 @@ public class MainActivity extends Activity {
         }
         for (int i = 0; i < msgs.length(); i++) {
             JSONObject m = msgs.optJSONObject(i);
-            if (m == null) continue;
-            addMessage(m.optString("role"), m.optString("content"), i == lastAssistant && !busy);
+            if (m != null) addMessage(i, m, i == lastAssistant && !busy);
         }
         if (busy) addPending();
         scrollDown();
@@ -338,7 +499,8 @@ public class MainActivity extends Activity {
 
     private void addWelcome() {
         TextView t = text("Halo, saya Degecloud GG. Pilih model dengan menekan nama model di atas, "
-                + "isi API key lewat Atur, lalu mulai chat. Coba salah satu contoh berikut:", 15, MUTED);
+                + "isi API key lewat Atur, lalu mulai chat. Kamu bisa melampirkan foto, memakai suara, "
+                + "dan mengaktifkan pencarian web. Coba salah satu contoh berikut:", 15, MUTED);
         t.setPadding(dp(4), dp(16), dp(4), dp(12));
         chatBox.addView(t);
         for (final String tip : TIPS) {
@@ -351,22 +513,38 @@ public class MainActivity extends Activity {
 
     private void addPending() {
         LinearLayout bubble = bubbleBox(false);
-        streamingView = text(streamBuf.length() == 0 ? "Sedang berpikir..." : streamBuf.toString(), 15, TEXT);
+        streamingView = text(streamBuf.length() == 0 ? "Sedang berpikir..." : streamBuf.toString(),
+                bodySp(), TEXT);
         bubble.addView(streamingView);
         chatBox.addView(bubble, bubbleParams(false));
     }
 
-    private void addMessage(String role, String content, boolean canRegen) {
+    private void addMessage(final int index, JSONObject m, boolean canRegen) {
+        String role = m.optString("role");
+        final String content = m.optString("content");
+        String img = m.optString("img", "");
         boolean me = "user".equals(role);
+
         LinearLayout bubble = bubbleBox(me);
         if (me) {
-            TextView t = text(content, 15, TEXT);
-            t.setTextIsSelectable(true);
-            bubble.addView(t);
+            if (!img.isEmpty()) bubble.addView(imageView(img), imageParams());
+            if (!content.isEmpty()) {
+                TextView t = text(content, bodySp(), TEXT);
+                t.setTextIsSelectable(true);
+                bubble.addView(t);
+            }
+            if (!busy) {
+                LinearLayout actions = row();
+                actions.setGravity(Gravity.END);
+                actions.addView(smallButton("Salin", v -> copyText(content)));
+                actions.addView(smallButton("Edit", v -> editMessage(index)));
+                bubble.addView(actions, lp(MATCH, WRAP, dp(2)));
+            }
         } else {
             renderRich(bubble, content);
             LinearLayout actions = row();
             actions.setGravity(Gravity.END);
+            actions.addView(smallButton("Dengarkan", v -> speak(content)));
             actions.addView(smallButton("Salin", v -> copyText(content)));
             if (canRegen) actions.addView(smallButton("Ulangi", v -> regenerate()));
             bubble.addView(actions, lp(MATCH, WRAP, dp(2)));
@@ -388,13 +566,27 @@ public class MainActivity extends Activity {
         return p;
     }
 
+    private LinearLayout.LayoutParams imageParams() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(220), WRAP);
+        p.setMargins(0, 0, 0, dp(6));
+        return p;
+    }
+
+    private ImageView imageView(String name) {
+        ImageView iv = new ImageView(this);
+        iv.setAdjustViewBounds(true);
+        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iv.setImageBitmap(Media.thumb(this, name, 480));
+        return iv;
+    }
+
     private void renderRich(LinearLayout parent, String src) {
         String[] parts = src.split("```", -1);
         for (int i = 0; i < parts.length; i++) {
             if (i % 2 == 1) {
                 addCode(parent, codeBody(parts[i]));
             } else if (!parts[i].trim().isEmpty()) {
-                TextView t = text("", 15, TEXT);
+                TextView t = text("", bodySp(), TEXT);
                 t.setText(markdown(parts[i].trim()));
                 t.setTextIsSelectable(true);
                 t.setLineSpacing(dp(2), 1f);
@@ -475,26 +667,163 @@ public class MainActivity extends Activity {
         toast("Disalin");
     }
 
+    private void speak(String content) {
+        if (tts == null || !ttsReady) {
+            toast("Suara jawaban belum siap");
+            return;
+        }
+        String plain = content.replaceAll("(?s)```.*?```", " blok kode. ")
+                .replaceAll("[*#`_>|]", " ");
+        tts.stop();
+        tts.speak(plain, TextToSpeech.QUEUE_FLUSH, null, "degecloud");
+    }
+
+    private void share(String text, String title) {
+        Intent s = new Intent(Intent.ACTION_SEND);
+        s.setType("text/plain");
+        s.putExtra(Intent.EXTRA_TEXT, text);
+        try {
+            startActivity(Intent.createChooser(s, title));
+        } catch (ActivityNotFoundException e) {
+            toast("Tidak ada aplikasi untuk membagikan");
+        }
+    }
+
+    private static String chatAsText(ChatStore.Chat c) {
+        StringBuilder sb = new StringBuilder(c.title).append("\n\n");
+        for (int i = 0; i < c.messages.length(); i++) {
+            JSONObject m = c.messages.optJSONObject(i);
+            if (m == null) continue;
+            String who = "user".equals(m.optString("role")) ? "Saya" : "Degecloud GG";
+            sb.append(who).append(":\n").append(m.optString("content"));
+            if (!m.optString("img", "").isEmpty()) sb.append("\n[lampiran gambar]");
+            sb.append("\n\n");
+        }
+        return sb.toString();
+    }
+
+    private void shareChat() {
+        share(chatAsText(store.current()), "Bagikan chat");
+    }
+
+    private void exportAll() {
+        StringBuilder sb = new StringBuilder();
+        for (ChatStore.Chat c : store.sorted()) {
+            sb.append(chatAsText(c)).append("==========\n\n");
+        }
+        share(sb.toString(), "Ekspor semua chat");
+    }
+
     private void showHistory() {
         if (busy) {
             toast("Tunggu jawaban selesai dulu");
             return;
         }
-        final List<ChatStore.Chat> list = store.sorted();
-        String[] labels = new String[list.size()];
-        for (int i = 0; i < list.size(); i++) {
-            ChatStore.Chat c = list.get(i);
-            labels[i] = c.title + "  (" + c.messages.length() + " pesan)";
-        }
-        new AlertDialog.Builder(this)
+        LinearLayout box = vertical();
+        box.setPadding(dp(12), dp(4), dp(12), 0);
+
+        final EditText search = new EditText(this);
+        search.setHint("Cari judul atau isi chat");
+        search.setHintTextColor(MUTED);
+        search.setTextColor(TEXT);
+        search.setSingleLine(true);
+        box.addView(search);
+
+        final LinearLayout list = vertical();
+        ScrollView sv = new ScrollView(this);
+        sv.addView(list);
+        box.addView(sv, new LinearLayout.LayoutParams(MATCH, dp(360)));
+
+        final AlertDialog dlg = new AlertDialog.Builder(this)
                 .setTitle("Riwayat chat")
-                .setItems(labels, (d, which) -> {
-                    store.select(list.get(which).id);
+                .setView(box)
+                .setPositiveButton("Chat baru", (d, w) -> newChat())
+                .setNegativeButton("Tutup", null)
+                .create();
+
+        search.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                fillHistory(list, search, dlg);
+            }
+        });
+
+        fillHistory(list, search, dlg);
+        dlg.show();
+    }
+
+    private void fillHistory(LinearLayout list, EditText search, final AlertDialog dlg) {
+        list.removeAllViews();
+        final String q = search.getText().toString().trim().toLowerCase(Locale.ROOT);
+        for (final ChatStore.Chat c : store.sorted()) {
+            if (!q.isEmpty() && !chatMatches(c, q)) continue;
+            LinearLayout r = row();
+            Button open = button(c.title + "  (" + c.messages.length() + " pesan)", SURFACE2, TEXT, v -> {
+                store.select(c.id);
+                dlg.dismiss();
+                refresh();
+            });
+            open.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            r.addView(open, new LinearLayout.LayoutParams(0, WRAP, 1f));
+            r.addView(smallButton("Hapus", v -> confirmDeleteChat(c, list, search, dlg)));
+            list.addView(r, lp(MATCH, WRAP, dp(3)));
+        }
+        if (list.getChildCount() == 0) {
+            list.addView(text("Tidak ada chat yang cocok", 13, MUTED));
+        }
+    }
+
+    private static boolean chatMatches(ChatStore.Chat c, String q) {
+        if (c.title.toLowerCase(Locale.ROOT).contains(q)) return true;
+        for (int i = 0; i < c.messages.length(); i++) {
+            JSONObject m = c.messages.optJSONObject(i);
+            if (m != null && m.optString("content").toLowerCase(Locale.ROOT).contains(q)) return true;
+        }
+        return false;
+    }
+
+    private void confirmDeleteChat(final ChatStore.Chat c, final LinearLayout list,
+                                   final EditText search, final AlertDialog dlg) {
+        new AlertDialog.Builder(this)
+                .setTitle("Hapus chat ini?")
+                .setMessage("\"" + c.title + "\" akan dihapus permanen.")
+                .setPositiveButton("Hapus", (d, w) -> {
+                    store.delete(c.id);
+                    refresh();
+                    fillHistory(list, search, dlg);
+                })
+                .setNegativeButton("Batal", null)
+                .show();
+    }
+
+    private void renameChat() {
+        if (busy) {
+            toast("Tunggu jawaban selesai dulu");
+            return;
+        }
+        final EditText et = new EditText(this);
+        et.setText(store.current().title);
+        et.setTextColor(TEXT);
+        et.setSingleLine(true);
+        new AlertDialog.Builder(this)
+                .setTitle("Ganti judul chat")
+                .setView(et)
+                .setPositiveButton("Simpan", (d, w) -> {
+                    String t = et.getText().toString().trim();
+                    if (t.isEmpty()) return;
+                    store.current().title = t;
+                    store.save();
                     refresh();
                 })
-                .setPositiveButton("Chat baru", (d, w) -> newChat())
-                .setNeutralButton("Hapus ini", (d, w) -> confirmDeleteCurrent())
-                .setNegativeButton("Tutup", null)
+                .setNegativeButton("Batal", null)
                 .show();
     }
 
@@ -508,23 +837,8 @@ public class MainActivity extends Activity {
             return;
         }
         store.create();
+        pendingImg = null;
         refresh();
-    }
-
-    private void confirmDeleteCurrent() {
-        if (busy) {
-            toast("Tunggu jawaban selesai dulu");
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("Hapus chat ini?")
-                .setMessage("Percakapan aktif akan dihapus permanen.")
-                .setPositiveButton("Hapus", (d, w) -> {
-                    store.delete(store.current().id);
-                    refresh();
-                })
-                .setNegativeButton("Batal", null)
-                .show();
     }
 
     private void pickProvider() {
@@ -552,23 +866,43 @@ public class MainActivity extends Activity {
 
         final EditText keyEt = field("API key " + p.name, prefs.getString("key_" + p.id, ""), 1);
         final EditText modelEt = field("Nama model", modelFor(p), 1);
-        final EditText sysEt = field("Karakter AI (system prompt)",
-                prefs.getString("system", DEFAULT_SYSTEM), 5);
-        final CheckBox deepCb = new CheckBox(this);
-        deepCb.setText("Penalaran mendalam");
-        deepCb.setTextColor(TEXT);
-        deepCb.setChecked(prefs.getBoolean("deep", false));
+        final EditText urlEt = field("https://domain/v1 (khusus Kustom)", prefs.getString("custom_url", ""), 1);
+        final EditText sysEt = field("Karakter AI (system prompt)", prefs.getString("system", DEFAULT_SYSTEM), 4);
+        final EditText braveEt = field("API key Brave Search (opsional)", prefs.getString("brave_key", ""), 1);
+        final CheckBox deepCb = checkbox("Penalaran mendalam", prefs.getBoolean("deep", false));
+        final CheckBox webCb = checkbox("Cari web otomatis", prefs.getBoolean("web", false));
+        final int[] len = {prefs.getInt("length", 1)};
+        final int[] font = {prefs.getInt("font", 1)};
+
+        final Button lenBtn = smallButton("Panjang jawaban: " + LEN_NAMES[len[0]], null);
+        lenBtn.setOnClickListener(v -> {
+            len[0] = (len[0] + 1) % LEN_NAMES.length;
+            lenBtn.setText("Panjang jawaban: " + LEN_NAMES[len[0]]);
+        });
+        final Button fontBtn = smallButton("Ukuran teks: " + FONT_NAMES[font[0]], null);
+        fontBtn.setOnClickListener(v -> {
+            font[0] = (font[0] + 1) % FONT_NAMES.length;
+            fontBtn.setText("Ukuran teks: " + FONT_NAMES[font[0]]);
+        });
 
         form.addView(label("API key " + p.name));
         form.addView(keyEt);
         form.addView(label("Model"));
         form.addView(modelEt);
         form.addView(smallButton("Pilih model preset", v -> pickPreset(p, modelEt)), lp(MATCH, WRAP, dp(4)));
+        form.addView(label("Base URL Kustom"));
+        form.addView(urlEt);
         form.addView(label("Karakter"));
         form.addView(sysEt);
         form.addView(smallButton("Pilih karakter preset", v -> pickCharacter(sysEt)), lp(MATCH, WRAP, dp(4)));
-        form.addView(deepCb, lp(MATCH, WRAP, dp(8)));
-        form.addView(smallButton("Bagikan chat aktif", v -> shareChat()), lp(MATCH, WRAP, dp(8)));
+        form.addView(lenBtn, lp(MATCH, WRAP, dp(8)));
+        form.addView(fontBtn, lp(MATCH, WRAP, dp(4)));
+        form.addView(deepCb, lp(MATCH, WRAP, dp(4)));
+        form.addView(label("Pencarian web"));
+        form.addView(webCb);
+        form.addView(braveEt);
+        form.addView(smallButton("Bagikan chat aktif", v -> shareChat()), lp(MATCH, WRAP, dp(10)));
+        form.addView(smallButton("Ekspor semua chat (teks)", v -> exportAll()), lp(MATCH, WRAP, dp(4)));
         form.addView(smallButton("Hapus semua chat", v -> confirmClearAll()), lp(MATCH, WRAP, dp(4)));
 
         ScrollView sv = new ScrollView(this);
@@ -582,8 +916,13 @@ public class MainActivity extends Activity {
                     prefs.edit()
                             .putString("key_" + p.id, keyEt.getText().toString().trim())
                             .putString("model_" + p.id, modelEt.getText().toString().trim())
+                            .putString("custom_url", urlEt.getText().toString().trim())
                             .putString("system", sys.isEmpty() ? DEFAULT_SYSTEM : sys)
+                            .putString("brave_key", braveEt.getText().toString().trim())
                             .putBoolean("deep", deepCb.isChecked())
+                            .putBoolean("web", webCb.isChecked())
+                            .putInt("length", len[0])
+                            .putInt("font", font[0])
                             .apply();
                     refresh();
                     toast("Pengaturan tersimpan");
@@ -593,6 +932,10 @@ public class MainActivity extends Activity {
     }
 
     private void pickPreset(AiClient.Provider p, final EditText target) {
+        if (p.models.length == 0) {
+            toast("Tidak ada preset. Ketik nama model langsung.");
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Model " + p.name)
                 .setItems(p.models, (d, which) -> target.setText(p.models[which]))
@@ -618,32 +961,15 @@ public class MainActivity extends Activity {
                 .setMessage("Semua riwayat percakapan akan hilang permanen.")
                 .setPositiveButton("Hapus semua", (d, w) -> {
                     store.clearAll();
+                    pendingImg = null;
                     refresh();
                 })
                 .setNegativeButton("Batal", null)
                 .show();
     }
 
-    private void shareChat() {
-        ChatStore.Chat chat = store.current();
-        StringBuilder sb = new StringBuilder(chat.title).append("\n\n");
-        for (int i = 0; i < chat.messages.length(); i++) {
-            JSONObject m = chat.messages.optJSONObject(i);
-            if (m == null) continue;
-            String who = "user".equals(m.optString("role")) ? "Saya" : "Degecloud GG";
-            sb.append(who).append(":\n").append(m.optString("content")).append("\n\n");
-        }
-        Intent share = new Intent(Intent.ACTION_SEND);
-        share.setType("text/plain");
-        share.putExtra(Intent.EXTRA_TEXT, sb.toString());
-        try {
-            startActivity(Intent.createChooser(share, "Bagikan chat"));
-        } catch (ActivityNotFoundException e) {
-            toast("Tidak ada aplikasi untuk membagikan");
-        }
-    }
-
     private void startVoice() {
+        if (busy) return;
         Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
         i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID");
@@ -655,13 +981,84 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void pickImage() {
+        if (busy) {
+            toast("Tunggu jawaban selesai dulu");
+            return;
+        }
+        if (!provider().vision) {
+            toast("Provider ini belum mendukung gambar. Ganti ke OpenAI, Claude, Gemini, OpenRouter, atau Kustom.");
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType("image/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        try {
+            startActivityForResult(Intent.createChooser(i, "Pilih gambar"), REQ_IMAGE);
+        } catch (ActivityNotFoundException e) {
+            toast("Pemilih gambar tidak tersedia");
+        }
+    }
+
     private String buildSystem() {
         String base = prefs.getString("system", DEFAULT_SYSTEM).trim();
+        if (base.isEmpty()) base = DEFAULT_SYSTEM;
         String date = new SimpleDateFormat("EEEE, d MMMM yyyy", new Locale("id", "ID")).format(new Date());
         StringBuilder sb = new StringBuilder(base);
         sb.append("\n\nTanggal hari ini: ").append(date).append(".");
         if (prefs.getBoolean("deep", false)) sb.append("\n\n").append(DEEP_HINT);
+        String len = lengthHint();
+        if (!len.isEmpty()) sb.append("\n\n").append(len);
         return sb.toString();
+    }
+
+    private String lengthHint() {
+        int l = prefs.getInt("length", 1);
+        if (l == 0) return "Gaya jawaban: ringkas dan padat, fokus pada poin inti.";
+        if (l == 2) return "Gaya jawaban: detail dan lengkap, sertakan contoh konkret dan langkah yang jelas.";
+        return "";
+    }
+
+    private List<AiClient.Turn> buildTurns(ChatStore.Chat chat, AiClient.Provider p) {
+        List<AiClient.Turn> out = new ArrayList<>();
+        JSONArray msgs = chat.messages;
+        int lastUser = -1;
+        for (int i = msgs.length() - 1; i >= 0; i--) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m != null && "user".equals(m.optString("role"))) {
+                lastUser = i;
+                break;
+            }
+        }
+        for (int i = 0; i < msgs.length(); i++) {
+            JSONObject m = msgs.optJSONObject(i);
+            if (m == null) continue;
+            String role = m.optString("role");
+            String text = m.optString("content");
+            String img = m.optString("img", "");
+            String b64 = null;
+            if (!img.isEmpty()) {
+                if (i == lastUser && p.vision) b64 = Media.base64(this, img);
+                if (b64 == null) {
+                    text = (text.isEmpty() ? "" : text + "\n") + "[Pesan ini sebelumnya berisi gambar]";
+                }
+            }
+            if (b64 != null && text.isEmpty()) text = "Tolong jelaskan gambar ini.";
+            out.add(new AiClient.Turn(role, text, b64, b64 == null ? null : "image/jpeg"));
+        }
+        return out;
+    }
+
+    private static String lastUserText(ChatStore.Chat chat) {
+        for (int i = chat.messages.length() - 1; i >= 0; i--) {
+            JSONObject m = chat.messages.optJSONObject(i);
+            if (m != null && "user".equals(m.optString("role"))) return m.optString("content");
+        }
+        return "";
+    }
+
+    private static String cut(String s, int max) {
+        return s.length() > max ? s.substring(0, max) : s;
     }
 
     private AiClient.Provider provider() {
@@ -673,12 +1070,37 @@ public class MainActivity extends Activity {
         return m.isEmpty() ? p.defaultModel : m;
     }
 
-    private static JSONArray copyOf(JSONArray a) {
+    private String urlFor(AiClient.Provider p) {
+        if (!"custom".equals(p.id)) return p.url;
+        String base = prefs.getString("custom_url", "").trim();
+        if (base.isEmpty()) return "";
+        if (base.endsWith("/chat/completions")) return base;
+        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        return base + "/chat/completions";
+    }
+
+    private String braveKey() {
+        return prefs.getString("brave_key", "").trim();
+    }
+
+    private boolean webOn() {
+        return prefs.getBoolean("web", false) && !braveKey().isEmpty();
+    }
+
+    private int bodySp() {
+        int f = prefs.getInt("font", 1);
+        return FONT_SP[Math.max(0, Math.min(FONT_SP.length - 1, f))];
+    }
+
+    private static JSONObject newMsg(String role, String content, String img) {
+        JSONObject o = new JSONObject();
         try {
-            return new JSONArray(a.toString());
-        } catch (Exception e) {
-            return new JSONArray();
+            o.put("role", role);
+            o.put("content", content);
+            if (img != null && !img.isEmpty()) o.put("img", img);
+        } catch (Exception ignored) {
         }
+        return o;
     }
 
     private Button button(String label, int bg, int fg, View.OnClickListener listener) {
@@ -722,6 +1144,14 @@ public class MainActivity extends Activity {
         e.setMinLines(lines);
         e.setMaxLines(lines > 1 ? 8 : 1);
         return e;
+    }
+
+    private CheckBox checkbox(String text, boolean checked) {
+        CheckBox c = new CheckBox(this);
+        c.setText(text);
+        c.setTextColor(TEXT);
+        c.setChecked(checked);
+        return c;
     }
 
     private LinearLayout vertical() {

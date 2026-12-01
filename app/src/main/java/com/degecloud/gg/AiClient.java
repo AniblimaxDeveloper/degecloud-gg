@@ -10,11 +10,26 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 final class AiClient {
 
     interface Listener {
         void onDelta(String text);
+    }
+
+    static final class Turn {
+        final String role;
+        final String text;
+        final String imageB64;
+        final String imageMime;
+
+        Turn(String role, String text, String imageB64, String imageMime) {
+            this.role = role;
+            this.text = text;
+            this.imageB64 = imageB64;
+            this.imageMime = imageMime;
+        }
     }
 
     static final class Call {
@@ -34,85 +49,97 @@ final class AiClient {
 
     static final class Provider {
         final String id, name, type, url, defaultModel;
+        final boolean vision;
         final String[] models;
 
-        Provider(String id, String name, String type, String url, String defaultModel, String... models) {
+        Provider(String id, String name, String type, String url, String defaultModel,
+                 boolean vision, String... models) {
             this.id = id;
             this.name = name;
             this.type = type;
             this.url = url;
             this.defaultModel = defaultModel;
+            this.vision = vision;
             this.models = models;
         }
     }
 
     static final Provider[] PROVIDERS = {
             new Provider("deepseek", "DeepSeek", "openai",
-                    "https://api.deepseek.com/chat/completions", "deepseek-chat",
+                    "https://api.deepseek.com/chat/completions", "deepseek-chat", false,
                     "deepseek-chat", "deepseek-reasoner"),
             new Provider("openai", "OpenAI", "openai",
-                    "https://api.openai.com/v1/chat/completions", "gpt-4.1-mini",
+                    "https://api.openai.com/v1/chat/completions", "gpt-4.1-mini", true,
                     "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini"),
             new Provider("anthropic", "Claude", "anthropic",
-                    "https://api.anthropic.com/v1/messages", "claude-sonnet-5-5",
+                    "https://api.anthropic.com/v1/messages", "claude-sonnet-5-5", true,
                     "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"),
             new Provider("gemini", "Gemini", "gemini",
-                    "https://generativelanguage.googleapis.com/v1beta/models/", "gemini-2.5-flash",
+                    "https://generativelanguage.googleapis.com/v1beta/models/", "gemini-2.5-flash", true,
                     "gemini-2.5-flash", "gemini-2.5-pro"),
             new Provider("groq", "Groq", "openai",
-                    "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile",
+                    "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", false,
                     "llama-3.3-70b-versatile", "llama-3.1-8b-instant"),
             new Provider("openrouter", "OpenRouter", "openai",
-                    "https://openrouter.ai/api/v1/chat/completions", "openrouter/auto",
-                    "openrouter/auto")
+                    "https://openrouter.ai/api/v1/chat/completions", "openrouter/auto", true,
+                    "openrouter/auto"),
+            new Provider("custom", "Kustom", "openai", "", "", true)
     };
 
-    static JSONObject msg(String role, String content) {
-        JSONObject o = new JSONObject();
-        try {
-            o.put("role", role);
-            o.put("content", content);
-        } catch (Exception ignored) {
-        }
-        return o;
-    }
-
-    static String stream(Provider p, String key, String model, String system, JSONArray hist,
-                         Call call, Listener listener) throws Exception {
+    static String stream(Provider p, String url, String key, String model, String system,
+                         List<Turn> turns, Call call, Listener listener) throws Exception {
         if (call.isCancelled()) return "";
         HttpURLConnection c;
         switch (p.type) {
             case "anthropic":
-                c = open(p.url, anthropicBody(model, system, hist).toString(), call,
+                c = open(url, anthropicBody(model, system, turns).toString(), call,
                         "x-api-key", key, "anthropic-version", "2023-06-01");
                 break;
             case "gemini":
-                c = open(p.url + model + ":streamGenerateContent?alt=sse",
-                        geminiBody(system, hist).toString(), call, "x-goog-api-key", key);
+                c = open(url + model + ":streamGenerateContent?alt=sse",
+                        geminiBody(system, turns).toString(), call, "x-goog-api-key", key);
                 break;
             default:
-                c = open(p.url, openAiBody(model, system, hist).toString(), call,
+                c = open(url, openAiBody(model, system, turns).toString(), call,
                         "Authorization", "Bearer " + key);
                 break;
         }
         return readStream(p.type, c, call, listener);
     }
 
-    private static JSONObject openAiBody(String model, String system, JSONArray hist) throws Exception {
+    private static JSONObject openAiBody(String model, String system, List<Turn> turns) throws Exception {
         JSONArray msgs = new JSONArray();
-        if (!system.isEmpty()) msgs.put(msg("system", system));
-        for (int i = 0; i < hist.length(); i++) {
-            JSONObject m = hist.getJSONObject(i);
-            msgs.put(msg(m.getString("role"), m.getString("content")));
+        if (!system.isEmpty()) {
+            msgs.put(new JSONObject().put("role", "system").put("content", system));
+        }
+        for (Turn t : turns) {
+            JSONObject m = new JSONObject().put("role", t.role);
+            if (t.imageB64 == null) {
+                m.put("content", t.text);
+            } else {
+                JSONArray parts = new JSONArray();
+                parts.put(new JSONObject().put("type", "text").put("text", t.text));
+                parts.put(new JSONObject().put("type", "image_url").put("image_url",
+                        new JSONObject().put("url", "data:" + t.imageMime + ";base64," + t.imageB64)));
+                m.put("content", parts);
+            }
+            msgs.put(m);
         }
         return new JSONObject().put("model", model).put("messages", msgs).put("stream", true);
     }
 
-    private static JSONObject anthropicBody(String model, String system, JSONArray hist) throws Exception {
+    private static JSONObject anthropicBody(String model, String system, List<Turn> turns) throws Exception {
         JSONArray msgs = new JSONArray();
-        for (int i = 0; i < hist.length(); i++) {
-            JSONObject m = hist.getJSONObject(i);
-            msgs.put(msg(m.getString("role"), m.getString("content")));
+        for (Turn t : turns) {
+            JSONArray content = new JSONArray();
+            if (t.imageB64 != null) {
+                content.put(new JSONObject().put("type", "image").put("source",
+                        new JSONObject().put("type", "base64")
+                                .put("media_type", t.imageMime)
+                                .put("data", t.imageB64)));
+            }
+            content.put(new JSONObject().put("type", "text").put("text", t.text));
+            msgs.put(new JSONObject().put("role", t.role).put("content", content));
         }
         JSONObject body = new JSONObject()
                 .put("model", model)
@@ -123,13 +150,17 @@ final class AiClient {
         return body;
     }
 
-    private static JSONObject geminiBody(String system, JSONArray hist) throws Exception {
+    private static JSONObject geminiBody(String system, List<Turn> turns) throws Exception {
         JSONArray contents = new JSONArray();
-        for (int i = 0; i < hist.length(); i++) {
-            JSONObject m = hist.getJSONObject(i);
-            String role = "assistant".equals(m.getString("role")) ? "model" : "user";
-            JSONObject part = new JSONObject().put("text", m.getString("content"));
-            contents.put(new JSONObject().put("role", role).put("parts", new JSONArray().put(part)));
+        for (Turn t : turns) {
+            String role = "assistant".equals(t.role) ? "model" : "user";
+            JSONArray parts = new JSONArray();
+            if (t.imageB64 != null) {
+                parts.put(new JSONObject().put("inline_data",
+                        new JSONObject().put("mime_type", t.imageMime).put("data", t.imageB64)));
+            }
+            parts.put(new JSONObject().put("text", t.text));
+            contents.put(new JSONObject().put("role", role).put("parts", parts));
         }
         JSONObject body = new JSONObject().put("contents", contents);
         if (!system.isEmpty()) {
