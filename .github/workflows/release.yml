@@ -25,19 +25,19 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Decode keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
+      - name: Buat keystore sementara
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then echo "Secret KEYSTORE_BASE64 belum diisi"; exit 1; fi
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -alias degecloud \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=Degecloud GG, O=Degecloud, C=ID"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASS=$PASS" >> "$GITHUB_ENV"
+          echo "KEY_PASS=$PASS" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=degecloud" >> "$GITHUB_ENV"
 
       - name: Build release APK
-        env:
-          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
-          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.KEY_PASS }}
         run: |
           gradle assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk release.apk
